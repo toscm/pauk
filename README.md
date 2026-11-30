@@ -32,6 +32,7 @@ On macOS, let pauk run by itself instead of in a terminal:
 This also adds a menu bar item (`app/macos/PaukMenu.swift`, built with `swiftc`): it shows whether pauk runs and at which address, copies or opens that address, restarts or stops pauk, and opens the log `~/pauk/server.log`.
 Ctrl+Option+Cmd+P restarts pauk from anywhere.
 The service reads the API key from `~/pauk/secrets.yaml` (a login service does not see your shell's variables).
+It keeps the `PATH` of the shell that installed it, so that git finds its credential helper (e.g. `gh`) when pauk syncs the progress; run `pauk service install` again after that changes.
 
 To learn on several machines with the same progress, keep it in a private git repository that pauk syncs (details in `docs/files.md`, "Progress and sync"):
 

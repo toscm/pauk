@@ -62,7 +62,9 @@ export function service(sub: string | undefined): void {
   if (process.platform !== 'darwin') throw new Error('pauk service is for macOS (launchd); elsewhere use systemd or run `pauk start`');
   if (sub === 'install') {
     // the same node and the same cli.ts this command runs with, so code changes take effect on restart
-    const env: Record<string, string> = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` };
+    // plus the PATH of the installing shell: git's credential helpers (e.g. `gh`) must be found, or the progress sync cannot push
+    const dirs = [path.dirname(process.execPath), ...(process.env.PATH ?? '').split(':'), '/usr/bin', '/bin'];
+    const env: Record<string, string> = { PATH: [...new Set(dirs.filter((d) => d.startsWith('/')))].join(':') };
     if (process.env.PAUK_HOME) env.PAUK_HOME = HOME;
     load(SERVER, agent(SERVER, [process.execPath, '--disable-warning=ExperimentalWarning', fs.realpathSync(path.join(import.meta.dirname, 'cli.ts')), 'start'], env));
     console.log(`pauk runs as the login service ${SERVER} (log: ${path.join(HOME, 'server.log')})`);
