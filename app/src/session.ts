@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { loadFile, loadKnowledge, type Item, type Knowledge } from './knowledge.ts';
+import { inSubject, loadKnowledge, type Item, type Knowledge } from './knowledge.ts';
 import { Log } from './log.ts';
 import { capHinted, type Outcome, OUTCOMES } from './memory.ts';
 import { exerciseError, fromCard, grade, KEYED, modeOf, publicView, type Exercise } from './grader.ts';
@@ -29,14 +29,10 @@ export class Learner {
     this.reload();
   }
 
-  get ownItems(): string {
-    return path.join(this.dir, 'items.yaml');
-  }
-
   // Re-read knowledge files and replay the log (after a file changed).
   reload(): void {
-    const k = loadKnowledge(this.config.sources);
-    if (fs.existsSync(this.ownItems)) loadFile(k, this.dir, this.ownItems, k.media.push(this.dir) - 1, 'mine');
+    // the first source is the deck about pauk itself, which the settings can hide
+    const k = loadKnowledge(this.config.sources, undefined, this.settings.pauk_deck ? [] : this.config.sources.slice(0, 1));
     this.knowledge = k;
     this.log = (this.log ?? new Log(this.dir, this.config.device)).replay(k);
   }
@@ -60,11 +56,13 @@ interface Open {
   ex: Exercise;
   state: 'open' | 'answered' | 'graded';
   hinted: boolean;
+  revealed?: boolean;   // recall: the learner has seen the reference
+  card?: { ref: string; n: number };   // practice: the card it was built from (item, position)
   resp?: unknown;
   line?: string;   // id of the log line that recorded the grade
 }
 
-export type Goal = { subject?: string; teacher: boolean; minutes?: number };
+export type Goal = { subject?: string; teacher: boolean; minutes?: number; all?: boolean };   // all: practice repeats every item, due or not
 
 export class Session {
   id: string;
@@ -150,6 +148,7 @@ export class Session {
   reveal(id: string) {
     const o = this.exercises.get(id);
     if (!o || o.ex.kind !== 'recall' || o.state !== 'open') throw new Error('not an open recall exercise');
+    o.revealed = true;
     this.emit('reveal', { from: 'learner', id });   // not worth waking the teacher
     return { reference: o.ex.reference };
   }
@@ -185,16 +184,18 @@ export class Session {
     return { ok: true };
   }
 
-  introduce(ref: string) {
+  // `quiet` (practice): only the log line. Practice asks at once, and the
+  // item's text, which holds the answer, is offered after the answer.
+  introduce(ref: string, quiet = false) {
     const item = this.k.items.get(ref);
     if (!item) throw new Error(`unknown item ${ref}`);
     this.spendNew([ref]);
     this.log.add(this.k, { type: 'introduce', session: this.id, items: { [ref]: null } });
-    this.emit('item_card', { from: 'teacher', ref, label: item.label, gloss: item.gloss, body: item.body, mnemonic: item.mnemonic, anecdote: item.anecdote });
+    if (!quiet) this.emit('item_card', { from: 'teacher', ref, label: item.label, gloss: item.gloss, body: item.body, mnemonic: item.mnemonic, anecdote: item.anecdote });
     return { ok: true };
   }
 
-  ask(ex: Exercise) {
+  ask(ex: Exercise, card?: { ref: string; n: number }) {
     const err = exerciseError(ex);
     if (err) throw new Error(err);
     const waiting = [...this.exercises].filter(([, o]) => o.state === 'answered').map(([id]) => id);
@@ -206,8 +207,8 @@ export class Session {
     });
     this.spendNew(ex.items);
     const id = `e${this.exercises.size + 1}`;
-    this.exercises.set(id, { ex, state: 'open', hinted: false });
-    this.emit('exercise', { from: 'teacher', id, exercise: publicView(ex) });
+    this.exercises.set(id, { ex, state: 'open', hinted: false, card });
+    this.emit('exercise', { from: 'teacher', id, exercise: publicView(ex), ...this.more(ex) });
     return { exercise_id: id };
   }
 
@@ -255,8 +256,29 @@ export class Session {
     return { ok: true };
   }
 
+  // Practice: after the answer the browser offers the item's explanation, if it has one.
+  private more(ex: Exercise): { more?: true } {
+    const item = this.k.items.get(ex.items[0]);
+    return !this.goal.teacher && item && (item.body || item.mnemonic || item.anecdote) ? { more: true } : {};
+  }
+
+  // An item was edited: the practice exercises built from its cards take the new text.
+  refresh(ref: string): void {
+    for (const [id, o] of this.exercises) {
+      if (o.card?.ref !== ref) continue;
+      const item = this.k.items.get(ref);
+      const card = item?.cards[o.card.n] ?? item?.cards[0];
+      if (!card) continue;
+      const ex = fromCard(card);
+      if (o.state === 'open' && ex.kind === o.ex.kind) o.ex = ex;   // an open exercise is graded by the new key
+      const seen = o.state !== 'open' || o.revealed;
+      this.emit('exercise_changed', { from: 'pauk', id, exercise: publicView(ex), ...this.more(ex), ...(seen && ex.reference ? { reference: ex.reference } : {}) });
+    }
+  }
+
   // A new item spends the session's budget once; refuse beyond it.
   private spendNew(refs: string[]): void {
+    if (this.goal.all) return;   // "Repeat all" asks everything, new or not
     const unseen = refs.filter((r) => !this.log.states.has(r) && !this.newItems.has(r));
     if (unseen.length && this.newItems.size + unseen.length > this.learner.settings.new_items)
       throw new Error(`new_item_cap: ${this.learner.settings.new_items} new items per session; practise known items instead`);
@@ -268,7 +290,44 @@ export class Session {
   private recent: string[] = [];                 // the last items asked
   private streak = new Map<string, number>();    // correct answers in a row, this session
 
+  private todo: string[] | null = null;          // "Repeat all": the items not asked yet
+  private total = 0;
+
+  // "Repeat all" (before an exam): every item of the subject once, whatever
+  // the schedule says, the important ones first. A failed item comes back
+  // after two others until it is answered.
+  private repeatNext(): void {
+    if (!this.todo) {
+      this.todo = [...this.k.items.values()]
+        .filter((i) => inSubject(i, this.goal.subject) && i.cards.length && this.log.flags.get(i.ref) !== 'suspended')
+        .sort((a, b) => b.priority - a.priority).map((i) => i.ref);   // ties keep the order of the files
+      this.total = this.todo.length;
+    }
+    const usable = (r: string) => !!this.k.items.get(r)?.cards.length;
+    for (const [r] of this.streak) if (!usable(r)) this.streak.delete(r);   // deleted while practising
+    const failed = [...this.streak].filter(([, n]) => n === 0).map(([r]) => r);
+    let ref = failed.find((r) => !this.recent.slice(0, 2).includes(r));
+    while (!ref && this.todo.length) {
+      const r = this.todo.shift()!;
+      if (usable(r)) ref = r;
+    }
+    ref ??= failed[0];
+    if (!ref) {
+      this.emit('status', { text: '' });
+      return void this.emit('message', { from: 'pauk', text: this.total ? `All ${this.total} cards answered. Well done!` : 'Nothing to practise here.' });
+    }
+    const item = this.k.items.get(ref)!;
+    if (!this.log.states.has(ref)) this.introduce(ref, true);
+    const n = crypto.randomInt(item.cards.length);
+    this.ask(fromCard(item.cards[n]), { ref, n });
+    this.recent = [ref, ...this.recent].slice(0, 3);
+    const left = this.todo.length + (this.streak.has(ref) ? 0 : 1);   // not asked yet, with this one
+    const again = failed.length;
+    this.emit('status', { text: `${this.total - left - again} of ${this.total} done${again ? `, ${again} to repeat` : ''}` });
+  }
+
   practiceNext(): void {
+    if (this.goal.all) return this.repeatNext();
     // an item comes back after two others until it was right twice in a row
     const again = [...this.streak].filter(([r, n]) => n < 2 && !this.recent.slice(0, 2).includes(r)).map(([r]) => r);
     const n = next(this.k, this.log, this.goal.subject, 30);
@@ -276,9 +335,9 @@ export class Session {
       .map((r) => this.k.items.get(r)).filter((i) => i && i.cards.length && !this.recent.slice(0, 2).includes(i.ref)) as Item[];
     for (const item of candidates) {
       try {
-        if (!this.log.states.has(item.ref)) this.introduce(item.ref);
-        const card = item.cards[crypto.randomInt(item.cards.length)];
-        this.ask(fromCard(card));
+        if (!this.log.states.has(item.ref)) this.introduce(item.ref, true);
+        const n = crypto.randomInt(item.cards.length);
+        this.ask(fromCard(item.cards[n]), { ref: item.ref, n });
         this.recent = [item.ref, ...this.recent].slice(0, 3);
         return;
       } catch {

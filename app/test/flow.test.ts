@@ -22,7 +22,6 @@ function scratch(files: Record<string, string>) {
   }
   fs.writeFileSync(path.join(home, 'config.yaml'),
     `sources: [${src}]\nteacher: {model: claude-opus-5-5, effort: low, debug: true}\nprices: {claude-opus-5-5: [4, 20, 0.2, 5]}\n`);
-  fs.writeFileSync(path.join(home, 'secrets.yaml'), 'users: {tobi: {password: x, llm: true, budget: 1}}\n');
   return { home, src, config: loadConfig(home) };
 }
 
@@ -70,21 +69,82 @@ test('the log: replay gives the same states as live updates, amendments correct 
   assert.equal(fs.readdirSync(path.join(home, 'log')).length, 1);
 });
 
-test('practice without a teacher: cards, introductions, the new-item budget', () => {
+test('practice without a teacher: cards, no introductions, the new-item budget', () => {
   const { config } = scratch({ 'italian/a1.yaml': ITALIAN });
   const learner = new Learner('tobi', path.join(config.home, 'users', 'tobi'), config);
   learner.settings.new_items = 1;
   const s = new Session(learner, { subject: 'italian', teacher: false });
   s.start();
-  // essere requires present-are, so the rule comes first
-  const intro = s.events.find((e) => e.type === 'item_card')!;
-  assert.equal(intro.ref, 'it/present-are');
+  // essere requires present-are, so the rule comes first; practice asks at once, without showing the item
+  assert.equal(s.events.some((e) => e.type === 'item_card'), false);
   const ex = s.events.find((e) => e.type === 'exercise')!;
+  assert.deepEqual((ex.exercise as any).items, ['it/present-are']);
   assert.equal(JSON.stringify(ex).includes('correct'), false);
   s.answer(ex.id as string, { selected: ['-iamo'] });
   assert.equal(stateView(learner.log, 'it/present-are').reps, 1);
   // essere stays locked until its prerequisite is known
-  assert.equal(s.events.filter((e) => e.type === 'item_card').length, 1);
+  assert.equal(s.events.filter((e) => e.type === 'exercise').length, 1);
+});
+
+test('an item without cards is a question and its answer; an edit reaches the open exercise', () => {
+  const { config, src } = scratch({ 'topic/a.yaml': 'space: concepts\nitems:\n  - {key: q1, label: "What is x?", gloss: An x., body: More about x.}\n  - {key: bare, label: No answer yet}\n' });
+  const learner = new Learner('tobi', path.join(config.home, 'users', 'tobi'), config);
+  assert.deepEqual(learner.knowledge.items.get('concepts/q1')!.cards.map((c) => [c.type, c.q, c.answer]), [['recall', 'What is x?', ['An x.']]]);
+  assert.equal(learner.knowledge.items.get('concepts/bare')!.cards.length, 0);
+  const s = new Session(learner, { subject: 'topic', teacher: false });
+  s.start();
+  const ex = s.events.find((e) => e.type === 'exercise')!;
+  assert.equal(ex.more, true);   // there is an explanation to offer after the answer
+  assert.equal((ex.exercise as any).prompt, 'What is x?');
+  fs.writeFileSync(path.join(src, 'topic/a.yaml'), 'space: concepts\nitems:\n  - {key: q1, label: "What is an x?", gloss: Just an x.}\n');
+  learner.reload();
+  s.refresh('concepts/q1');
+  const ch = s.events.at(-1)!;
+  assert.equal(ch.type, 'exercise_changed');
+  assert.equal((ch.exercise as any).prompt, 'What is an x?');
+  assert.equal(ch.reference, undefined);   // not revealed yet, so the answer stays on the server
+  assert.equal(ch.more, undefined);
+  assert.equal(s.reveal(ex.id as string).reference, 'Just an x.');
+  s.refresh('concepts/q1');
+  assert.equal(s.events.at(-1)!.reference, 'Just an x.');
+});
+
+test('repeat all: every card once, due or not, beyond the new-item budget; a failed one returns', () => {
+  const deck = 'space: concepts\nitems:\n' + ['a', 'b', 'c', 'd'].map((k, i) => `  - {key: ${k}, label: "${k}?", gloss: "${k}!", priority: ${50 + i}}\n`).join('');
+  const { config } = scratch({ 'topic/a.yaml': deck });
+  const learner = new Learner('tobi', path.join(config.home, 'users', 'tobi'), config);
+  learner.settings.new_items = 1;
+  const s = new Session(learner, { subject: 'topic', teacher: false, all: true });
+  s.start();
+  const asked: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const ex = s.events.filter((e) => e.type === 'exercise').at(asked.length);
+    if (!ex) break;
+    const ref = (ex.exercise as any).items[0] as string;
+    s.reveal(ex.id as string);
+    s.answer(ex.id as string, { self: ref === 'concepts/d' && !asked.includes('d') ? 'fail' : 'good' });
+    asked.push(ref.slice(-1));
+  }
+  assert.deepEqual(asked, ['d', 'c', 'b', 'd', 'a']);   // by priority; d failed and came back after two others
+  assert.equal(s.events.at(-1)!.text, 'All 4 cards answered. Well done!');
+  assert.deepEqual(s.events.filter((e) => e.type === 'status').map((e) => e.text).slice(0, 5), ['0 of 4 done', '0 of 4 done, 1 to repeat', '1 of 4 done, 1 to repeat', '2 of 4 done, 1 to repeat', '3 of 4 done']);
+  // a second round asks all of them again, although none is due
+  const again = new Session(learner, { subject: 'topic', teacher: false, all: true });
+  again.start();
+  assert.equal(again.events.filter((e) => e.type === 'exercise').length, 1);
+  const plain = new Session(learner, { subject: 'topic', teacher: false });
+  plain.start();
+  assert.equal(plain.events.filter((e) => e.type === 'exercise').length, 0);   // ordinary practice has nothing to do
+});
+
+test('the deck about pauk can be hidden in the settings', () => {
+  const { config } = scratch({ 'topic/a.yaml': 'space: concepts\nitems:\n  - {key: a, label: A, gloss: an a}\n' });
+  const learner = new Learner('tobi', path.join(config.home, 'users', 'tobi'), config);
+  assert.ok([...learner.knowledge.subjects].some((s) => s.startsWith('pauk')));
+  learner.settings.pauk_deck = false;
+  learner.reload();
+  assert.deepEqual([...learner.knowledge.subjects], ['topic/a']);
+  assert.equal(learner.knowledge.media.length, config.sources.length);   // media paths keep their numbers
 });
 
 test('the teacher: tool calls act on the session, every call is logged with its cost', async () => {

@@ -3,7 +3,7 @@
 // Nothing to configure: pauk syncs the folder when it is a git repository.
 // It commits what it wrote, and when the branch has an upstream it also
 // pulls (rebase) and pushes. pauk syncs at startup, before and after each
-// session, every few minutes and when it stops; `pauk sync` syncs by hand.
+// session, every few minutes between sessions and when it stops; `pauk sync` syncs by hand.
 //
 // Conflicts are avoided rather than resolved: every device appends its log
 // lines to its own log/<device>/ folder, the other append-only files merge
@@ -19,7 +19,6 @@ const ATTRIBUTES = `# Written by pauk (src/sync.ts).
 * text eol=lf
 # Append-only files merge by keeping the lines of both sides.
 *.jsonl merge=union
-items.yaml merge=union
 `;
 const EVERY = 5 * 60 * 1000;
 
@@ -55,9 +54,11 @@ export class Sync {
   }
 
   // Sync every few minutes; `after` sees each result (e.g. to reload).
-  every(after: (r: SyncResult) => void, ms = EVERY): void {
+  // Not while `busy` says so: a running session syncs at its start and end,
+  // and a commit every few minutes in between is only noise.
+  every(after: (r: SyncResult) => void, busy: () => boolean = () => false, ms = EVERY): void {
     if (!this.enabled) return;
-    this.timer = setInterval(() => this.run('periodic').then(after, () => {}), ms);
+    this.timer = setInterval(() => { if (!busy()) this.run('periodic').then(after, () => {}); }, ms);
     this.timer.unref();
   }
 
@@ -113,13 +114,47 @@ export class Sync {
   }
 
   private git(...args: string[]): Promise<string> {
-    return new Promise((resolve, reject) => {
-      execFile('git', args, {
-        cwd: this.dir, timeout: 60_000, windowsHide: true,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },   // fail instead of waiting for a password
-      }, (err, stdout, stderr) => (err ? reject(new Error(`git ${args.join(' ')}: ${stderr || err.message}`)) : resolve(stdout.trim())));
-    });
+    return git(this.dir, ...args);
   }
+}
+
+function git(cwd: string, ...args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('git', args, {
+      cwd, timeout: 60_000, windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },   // fail instead of waiting for a password
+    }, (err, stdout, stderr) => (err ? reject(new Error(`git ${args.join(' ')}: ${stderr || err.message}`)) : resolve(stdout.trim())));
+  });
+}
+
+// A deck the app has edited (src/edit.ts) is committed at once, so that edits
+// made in the browser do not pile up uncommitted, and pushed when its branch
+// has an upstream. Only that file, and only when its source folder is the
+// top of a git repository; whatever else is changed there is left alone, and
+// nothing is pulled or rebased (a push that is refused is reported, the
+// commit stays). Returns what happened, for the console; null: no repository.
+let edits: Promise<unknown> = Promise.resolve();
+export function commitFile(roots: string[], file: string, message: string, device: string): Promise<string | null> {
+  const next = edits.then(async () => {
+    const root = roots.find((r) => file.startsWith(path.resolve(r) + path.sep) && fs.existsSync(path.join(r, '.git')));
+    if (!root) return null;
+    const rel = path.relative(path.resolve(root), file);
+    try {
+      await git(root, 'add', '--', rel);
+      if (!(await git(root, 'status', '--porcelain', '--', rel))) return null;
+      const email = await git(root, 'config', 'user.email').catch(() => '');
+      const who = email.trim() ? [] : ['-c', 'user.name=pauk', '-c', `user.email=pauk@${device}`];
+      await git(root, ...who, 'commit', '--quiet', '--only', '-m', message, '--', rel);
+      const upstream = await git(root, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}').catch(() => '');
+      if (!upstream) return `committed ${rel} (${message})`;
+      return git(root, 'push', '--quiet').then(() => `committed and pushed ${rel} (${message})`,
+        (err) => `committed ${rel} (${message}), not pushed: ${(err as Error).message.split('\n')[0]}`);
+    } catch (err) {
+      return `could not commit ${rel}: ${(err as Error).message}`;
+    }
+  });
+  edits = next.catch(() => {});
+  return next;
 }
 
 // One line for the console.

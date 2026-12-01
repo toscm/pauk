@@ -1,4 +1,4 @@
-// The browser app: login, the start page, and the chat with its
+// The browser app: the start page, the editor, and the chat with its
 // exercises. Every session event arrives over one EventSource and is
 // rendered by `show`; the server holds all state.
 
@@ -23,32 +23,20 @@ const button = (label: string, onclick: () => void, cls = '') => {
 async function api(method: string, url: string, body?: unknown): Promise<any> {
   const res = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json();
-  if (res.status === 401) view('login');
   if (!res.ok) throw new Error(data.error);
   return data;
 }
 
-type View = 'login' | 'browse' | 'settings' | 'chat';
-const VIEWS: View[] = ['login', 'browse', 'settings', 'chat'];
+type View = 'browse' | 'settings' | 'chat';
+const VIEWS: View[] = ['browse', 'settings', 'chat'];
 function view(name: View): void {
   for (const v of VIEWS) $(v).hidden = v !== name;
   $('session-nav').hidden = name !== 'chat';
-  $('tabs').hidden = $('navsearch').hidden = name === 'login' || name === 'chat';
+  $('tabs').hidden = $('navsearch').hidden = name === 'chat';
   for (const a of document.querySelectorAll<HTMLElement>('#tabs a')) a.classList.toggle('active', a.dataset.tab === name);
 }
 
-// --- login, account and settings ---------------------------------------
-
-$('login-form').onsubmit = async (e) => {
-  e.preventDefault();
-  const f = new FormData(e.target as HTMLFormElement);
-  try {
-    await api('POST', '/api/login', { name: f.get('name'), password: f.get('password') });
-    await home();
-  } catch (err) {
-    $('login-error').textContent = (err as Error).message;
-  }
-};
+// --- the user and the settings (no login: pauk has one user) ------------
 
 let me: any;
 type Subject = { path: string; items: number; due: number; by_mastery: number[]; failing: number; order: number | null; favorite: boolean; recent: number };
@@ -58,11 +46,12 @@ async function home(): Promise<void> {
   me = await api('GET', '/api/me');
   if (me.session) return openSession();
   subjects = await api('GET', '/api/subjects');
-  $('me').textContent = `Logged in as ${me.name}` + (me.llm ? ` · teacher: $${me.spent.toFixed(2)} spent this month` + (me.budget === null ? '' : ` of $${me.budget}`) : ' · practice only')
+  $('me').textContent = `Learning as ${me.name}` + (me.teacher ? ` · teacher: $${me.spent.toFixed(2)} spent this month` + (me.budget === null ? '' : ` of $${me.budget}`) : ' · practice only (no API key)')
     + (me.problems?.errors ? ` · ${me.problems.errors} errors in the knowledge files (pauk check)` : '');
   const form = $<HTMLFormElement>('settings-form');
   (form.elements.namedItem('language') as HTMLSelectElement).value = me.settings.language;
   (form.elements.namedItem('new_items') as HTMLInputElement).value = me.settings.new_items;
+  (form.elements.namedItem('pauk_deck') as HTMLInputElement).checked = me.settings.pauk_deck;
   route();
 }
 
@@ -81,13 +70,14 @@ const go = (hash: string) => { location.hash = hash; };
 $('settings-form').onsubmit = async (e) => {
   e.preventDefault();
   const f = new FormData(e.target as HTMLFormElement);
-  me = await api('PUT', '/api/settings', { language: f.get('language'), new_items: Number(f.get('new_items')) }).then(() => api('GET', '/api/me'));
+  me = await api('PUT', '/api/settings', { language: f.get('language'), new_items: Number(f.get('new_items')), pauk_deck: f.get('pauk_deck') === 'on' }).then(() => api('GET', '/api/me'));
+  subjects = await api('GET', '/api/subjects');
   $('saved').textContent = 'saved';
   setTimeout(() => ($('saved').textContent = ''), 1500);
 };
 
-const start = (subject: string, teacher: boolean) => async () => {
-  await api('POST', '/api/session', { subject, teacher });
+const start = (subject: string, teacher: boolean, all = false) => async () => {
+  await api('POST', '/api/session', { subject, teacher, all });
   openSession();
 };
 $('btn-end').onclick = () => api('POST', '/api/session/end').catch(() => home());
@@ -155,8 +145,11 @@ function star(path: string): HTMLButtonElement {
 
 function startButtons(path: string): HTMLElement {
   const row = el('div', 'row');
-  if (me.llm) row.append(button('Learn with the teacher', start(path, true)));
-  row.append(button('Practise', start(path, false), me.llm ? 'secondary' : ''));
+  if (me.teacher) row.append(button('Learn with the teacher', start(path, true)));
+  row.append(button('Practise', start(path, false), me.teacher ? 'secondary' : ''));
+  const all = button('Repeat all', start(path, false, true), 'secondary');
+  all.title = 'Every card here once, whether it is due or not, the important ones first (before an exam)';
+  row.append(all);
   return row;
 }
 
@@ -300,11 +293,10 @@ function renderBrowser(path: string): void {
   $('browse').replaceChildren(head, list);
   // the items filed here are the "files" of the folder
   const folders = children(path).length > 0;
-  if (!path) return void (me.admin && list.append(newRow('New folder', (r) => folderForm(path, r))));
+  if (!path) return void list.append(newRow('New folder', (r) => folderForm(path, r)));
   api('GET', `/api/items?subject=${encodeURIComponent(path)}`).then((items: ItemRow[]) => {
     if (location.hash.slice(1).split('/').slice(1).join('/') !== path) return;   // the user moved on
     for (const it of items) list.append(itemRow(it));
-    if (!me.admin) return;
     // a folder holds either folders or items, so it offers one of the two
     if (folders) list.append(newRow('New folder', (r) => folderForm(path, r)));
     else if (items.length >= 12) list.append(el('li', 'folder new muted', el('span', 'num'), el('span', 'name', 'Full: a folder holds at most 12 items')));
@@ -315,9 +307,10 @@ function renderBrowser(path: string): void {
   });
 }
 
-// --- editing (admins): a form in place of the row ----------------------
+// --- editing: a form in place of the row --------------------------------
 
-type Fields = { label?: string; gloss?: string; kind?: string; body?: string; mnemonic?: string; anecdote?: string; priority?: number | null; level?: number | null };
+type CardFields = { type?: string; q?: string; answer?: string };
+type Fields = { label?: string; gloss?: string; kind?: string; body?: string; mnemonic?: string; anecdote?: string; priority?: number | null; level?: number | null; cards?: CardFields[] };
 const KINDS = ['other', 'term', 'fact', 'word', 'phrase', 'form', 'rule', 'symbol', 'paper', 'skill'];
 
 async function refresh(path: string): Promise<void> {
@@ -333,26 +326,56 @@ function newRow(label: string, open: (row: HTMLElement) => void): HTMLElement {
   return li;
 }
 
-// The item's fields; `save` gets the changed values and may throw.
-function itemForm(f: Fields, save: (fields: Fields) => Promise<void>, replace: HTMLElement, extra: HTMLElement[] = []): void {
+// What the less obvious fields are for: shown on hover and on a click on the "?".
+const HELP: Record<string, string> = {
+  kind: 'What sort of thing the item is: a term, fact, word, phrase, form, rule, symbol, paper, skill, or other. The teacher uses it to choose fitting questions. Example: "word" for the Italian word "cane", "term" for "chemical shift".',
+  priority: 'How important the item is, from 0 to 100 (empty means 50). In a folder, new items with a higher priority are asked first, and a due review of an important item comes before one of a minor item. Example: 95 for a question you must be able to answer, 30 for a side detail.',
+  level: 'How advanced the item is, as a whole number (empty means none). Among new items of the same priority, lower levels are asked first. Example: 1 for a basic definition, 3 for a question that builds on it.',
+  mnemonic: 'A memory aid, shown with the explanation. Example: for "stalactite": "the c is for ceiling".',
+  anecdote: 'A short story or context that makes the item stick, shown with the explanation. Example: where you first met the word, or how a result was found.',
+};
+
+// The item's fields and its cards; `save` gets the values and may throw.
+// Returns the form, which stands in place of `replace` until it is cancelled.
+function itemForm(f: Fields, save: (fields: Fields) => Promise<void>, replace: HTMLElement, extra: HTMLElement[] = []): HTMLFormElement {
   const form = el('form', 'item-form') as HTMLFormElement;
   const input = (name: keyof Fields, label: string, value: unknown, tag = 'input') => {
     const i = el(tag) as HTMLInputElement;
     i.name = name;
     i.value = value == null ? '' : String(value);
-    if (tag === 'textarea') (i as unknown as HTMLTextAreaElement).rows = Math.min(12, Math.max(3, i.value.split('\n').length + 1));
-    return el('label', '', label, i);
+    if (tag === 'textarea') (i as unknown as HTMLTextAreaElement).rows = Math.min(12, Math.max(2, i.value.split('\n').length + 1));
+    return field(label, i, HELP[name]);
+  };
+  // a labelled control; with `help`, a "?" that shows it (hover or click)
+  const field = (label: string, control: HTMLElement, help?: string) => {
+    if (!help) return el('label', '', label, control);
+    const note = el('small', 'help-text', help);
+    note.hidden = true;
+    const q = button('?', () => { note.hidden = !note.hidden; }, 'help');
+    q.title = help;
+    q.setAttribute('aria-label', `What is ${label}?`);
+    return el('label', '', label, ' ', q, control, note);
   };
   const kind = el('select') as HTMLSelectElement;
   kind.name = 'kind';
   kind.append(...KINDS.map((k) => el('option', '', k)));
   kind.value = f.kind ?? 'other';
   const error = el('p', 'bad');
+  // Most items are a question and its answer. Only an item with cards of its
+  // own (several questions, or ones pauk grades itself) shows them here.
+  const cards: CardFields[] = f.cards ?? [];
+  const cardInputs = cards.flatMap((c, i) => {
+    const what = `Card ${i + 1} (${c.type})`;
+    return [input(`card-q-${i}` as keyof Fields, `${what}: its question`, c.q, 'textarea'),
+      ...(c.type === 'match' ? [] : [input(`card-a-${i}` as keyof Fields, `${what}: its answer${c.type === 'recall' ? '' : ', one per line'}`, c.answer, 'textarea')])];
+  });
   form.append(...extra,
-    input('label', 'Label: the question, word or name (Markdown)', f.label),
-    input('gloss', 'Short answer: one line', f.gloss),
-    input('body', 'Body: the full answer or explanation (Markdown, optional)', f.body, 'textarea'),
-    el('div', 'row', el('label', '', 'Kind', kind), input('priority', 'Priority 0–100', f.priority ?? ''), input('level', 'Level', f.level ?? '')),
+    input('label', cards.length ? 'Name: the word, term or question this item is about' : 'Question (or the word or term to explain)', f.label, 'textarea'),
+    input('gloss', cards.length ? 'Meaning: the short answer' : 'Answer', f.gloss, 'textarea'),
+    input('body', 'Explanation (optional): shown on request after the answer', f.body, 'textarea'),
+    ...(cards.length ? [el('p', 'muted', 'This item has its own cards. Practice asks these instead of the name above:')] : []),
+    ...cardInputs,
+    el('div', 'row', field('Kind', kind, HELP.kind), input('priority', 'Priority', f.priority ?? ''), input('level', 'Level', f.level ?? '')),
     input('mnemonic', 'Memory aid (optional)', f.mnemonic),
     input('anecdote', 'Anecdote (optional)', f.anecdote, 'textarea'),
     el('div', 'row', el('button', '', 'Save'), button('Cancel', () => form.replaceWith(replace), 'secondary')), error);
@@ -362,6 +385,7 @@ function itemForm(f: Fields, save: (fields: Fields) => Promise<void>, replace: H
     const fields: Fields = {};
     for (const k of ['label', 'gloss', 'body', 'mnemonic', 'anecdote', 'kind'] as const) fields[k] = String(data.get(k) ?? '');
     for (const k of ['priority', 'level'] as const) fields[k] = data.get(k) === '' ? null : Number(data.get(k));
+    if (cards.length) fields.cards = cards.map((_, i) => ({ q: String(data.get(`card-q-${i}`) ?? ''), answer: String(data.get(`card-a-${i}`) ?? '') }));
     try {
       await save(fields);
     } catch (err) {
@@ -369,7 +393,8 @@ function itemForm(f: Fields, save: (fields: Fields) => Promise<void>, replace: H
     }
   };
   replace.replaceWith(form);
-  form.querySelector<HTMLInputElement>('input:not([type=hidden])')?.focus();
+  form.querySelector<HTMLElement>('input:not([type=hidden]), textarea')?.focus();
+  return form;
 }
 
 function folderForm(parent: string, replace: HTMLElement): void {
@@ -411,11 +436,10 @@ function itemRow(it: ItemRow): HTMLElement {
     if (detail) return void (detail.remove(), detail = null);
     const d = await api('GET', `/api/item?ref=${encodeURIComponent(it.ref)}`);
     detail = el('li', 'item-detail',
-      md(`**${d.label}** — ${d.gloss}`), ...(d.body ? [md(d.body)] : []), ...(d.mnemonic ? [md(`💡 ${d.mnemonic}`)] : []),
-      ...(d.anecdote ? [md(`📖 ${d.anecdote}`)] : []), ...d.notes.map((n: string) => md(`📝 ${n}`)),
+      md(`**${d.label}**`), ...(d.gloss ? [md(d.gloss)] : []), ...more(d),
       el('p', 'muted', `${d.ref} · ${d.cards} card${d.cards === 1 ? '' : 's'} · ${d.state.reps} answers, ${d.state.lapses} forgotten`
         + (d.state.last_seen ? ` · last seen ${d.state.last_seen}` : '')));
-    if (me.admin) detail.append(button('Edit', async () => {
+    detail.append(button('Edit', async () => {
       const src = await api('GET', `/api/item/source?ref=${encodeURIComponent(it.ref)}`);
       if (src.locked) return void detail!.append(el('p', 'muted', src.locked));
       const subject = location.hash.slice(1).split('/').slice(1).join('/');
@@ -443,6 +467,47 @@ function row(label: string, path: string, s: Subject | undefined, folder: boolea
 
 let source: EventSource | null = null;
 const exercises = new Map<string, HTMLElement>();
+// The longer text of an item: its explanation, memory aid, anecdote and the teacher's notes.
+function more(d: any): HTMLElement[] {
+  return [...(d.body ? [md(d.body)] : []), ...(d.mnemonic ? [md(`💡 ${d.mnemonic}`)] : []),
+    ...(d.anecdote ? [md(`📖 ${d.anecdote}`)] : []), ...(d.notes ?? []).map((n: string) => md(`📝 ${n}`))];
+}
+
+// Practice, once the answer is on the screen: the item's explanation, closed
+// until asked for, so that a card you know takes one look and one click.
+function explanation(box: HTMLElement): void {
+  if (!box.dataset.more || box.querySelector('details.more')) return;
+  const d = el('details', 'more', el('summary', 'muted', 'Explanation')) as HTMLDetailsElement;
+  d.ontoggle = async () => {
+    if (!d.open || d.childElementCount > 1) return;
+    d.append(...more(await api('GET', `/api/item?ref=${encodeURIComponent(box.dataset.ref!)}`)));
+  };
+  box.querySelector('.answer')!.after(d);
+}
+
+// The item was edited: show its new text in the exercise at once.
+function changed(box: HTMLElement, e: Ev): void {
+  const seen = box.classList.contains('answered') || box.classList.contains('revealed');
+  if (!seen) return void box.replaceWith(exercise(e));
+  box.firstElementChild!.replaceWith(md(e.exercise.prompt));
+  if (e.reference) box.querySelector('.reference')?.replaceChildren(md(e.reference));
+  box.dataset.more = e.more ? '1' : '';
+  box.querySelector('details.more')?.remove();
+  explanation(box);
+}
+
+// Edit the item behind an exercise in a form below it.
+async function editBelow(box: HTMLElement, ref: string): Promise<void> {
+  if (box.nextElementSibling?.classList.contains('item-form')) return;
+  const src = await api('GET', `/api/item/source?ref=${encodeURIComponent(ref)}`);
+  const slot = el('p', 'muted', src.locked ?? '');
+  box.after(slot);
+  if (src.locked) return;
+  const form = itemForm(src.fields, async (fields) => {
+    await api('PUT', '/api/item', { ref, fields });   // the server answers with an exercise_changed event
+    form.remove();
+  }, slot);
+}
 
 function openSession(): void {
   source?.close();
@@ -487,16 +552,14 @@ function show(e: Ev): void {
       break;
     case 'learner_message': add(bubble('learner', e.text)); break;
     case 'message': add(bubble(e.from === 'pauk' ? 'pauk' : 'teacher', e.text)); break;
-    case 'item_card':
-      add(el('div', 'item-card', md(`**${e.label}** — ${e.gloss}`),
-        ...(e.body ? [md(e.body)] : []), ...(e.mnemonic ? [md(`💡 ${e.mnemonic}`)] : []), ...(e.anecdote ? [md(`📖 ${e.anecdote}`)] : []))); break;
+    case 'item_card': add(el('div', 'item-card', md(`**${e.label}**`), ...(e.gloss ? [md(e.gloss)] : []), ...more(e))); break;
     case 'exercise': add(exercise(e)); break;
+    case 'exercise_changed': if (box) changed(box, e); break;
     case 'answered': if (box) result(box, e); break;
     case 'graded': if (box) result(box, { ...e, outcome: worst(Object.values(e.outcomes)) }); break;
     case 'override': if (box) box.append(el('p', 'muted', `Corrected: ${e.reason}`)); break;
     case 'hint': if (box) box.append(el('div', 'hint', md(`Hint: ${e.text}`))); break;
     case 'explanation': if (box) box.append(el('div', 'explanation', md(e.text))); break;
-    case 'item_added': add(el('p', 'muted center', `New item: ${e.label}`)); break;
     case 'status':
       $('status').textContent = e.teacher === 'thinking' ? 'teacher is thinking…' : e.teacher === 'idle' ? '' : e.text ?? '';
       if (e.teacher === 'error' || e.teacher === 'budget') add(el('p', 'bad center', e.text));
@@ -519,9 +582,11 @@ function exercise(e: Ev): HTMLElement {
   const ex = e.exercise;
   const box = el('div', 'exercise', md(ex.prompt));
   exercises.set(e.id!, box);
+  box.dataset.ref = ex.items?.[0] ?? '';
+  box.dataset.more = e.more ? '1' : '';
   const answer = (resp: unknown) => {
     box.classList.add('answered');
-    box.querySelectorAll('button, input, select, textarea').forEach((c) => ((c as HTMLInputElement).disabled = true));
+    box.querySelectorAll('.answer button, .answer input, .answer select, .answer textarea').forEach((c) => ((c as HTMLInputElement).disabled = true));
     api('POST', '/api/session/answer', { id: e.id, resp }).catch((err) => box.append(el('p', 'bad', err.message)));
   };
   const form = el('div', 'answer');
@@ -558,16 +623,20 @@ function exercise(e: Ev): HTMLElement {
   } else if (ex.kind === 'recall') {
     form.append(button('Reveal the answer', async () => {
       const { reference } = await api('POST', '/api/session/reveal', { id: e.id });
+      box.classList.add('revealed');
       form.replaceChildren(el('div', 'reference', md(reference)), el('p', 'muted', 'How well did you know it?'),
         ...['fail', 'hard', 'good', 'easy'].map((o) => button({ fail: 'Not at all', hard: 'Partly', good: 'Well', easy: 'Easily' }[o]!, () => answer({ self: o }), 'secondary')));
+      explanation(box);
     }));
   }
   box.append(form);
-  if (me?.llm && $('composer').hidden === false) box.append(button('Explain', () => api('POST', '/api/session/explain', { id: e.id }), 'link'));
+  if (me?.teacher && $('composer').hidden === false) box.append(button('Explain', () => api('POST', '/api/session/explain', { id: e.id }), 'link'));
+  if (ex.items?.length) box.append(button('Edit', () => editBelow(box, ex.items[0]).catch((err) => box.append(el('p', 'bad', err.message))), 'link'));
   return box;
 }
 
 function result(box: HTMLElement, e: Ev): void {
+  if (!e.waiting_for) explanation(box);
   box.classList.add('answered', e.outcome ?? 'waiting');
   box.querySelectorAll('.answer button, .answer input, .answer select, .answer textarea').forEach((c) => ((c as HTMLInputElement).disabled = true));
   if (e.waiting_for) return void box.append(el('p', 'muted', 'Waiting for the teacher…'));
@@ -576,4 +645,7 @@ function result(box: HTMLElement, e: Ev): void {
   box.append(el('div', `verdict ${e.outcome}`, md(`${MARK[e.outcome] ?? ''} ${e.feedback ?? (e.outcome === 'good' || e.outcome === 'easy' ? '' : expected)}`)));
 }
 
-home().catch(() => view('login'));
+home().catch((err) => {
+  view('browse');
+  $('browse').replaceChildren(el('p', 'bad', `pauk does not answer: ${(err as Error).message}`));
+});

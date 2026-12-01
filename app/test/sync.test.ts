@@ -21,6 +21,28 @@ test('device names are folder-safe', () => {
   assert.equal(deviceName('Tobis-MacBook-Pro.local'), 'tobis-macbook-pro');
   assert.equal(deviceName('WORKSTATION01'), 'workstation01');
   assert.equal(deviceName('my laptop!'), 'my-laptop');
+  assert.equal(deviceName('Tobis-MacBook-Pro.fritz.box'), 'tobis-macbook-pro');   // the same machine in another network
+});
+
+test('a deck the app edited is committed alone, whatever else is changed in its repository', async () => {
+  const src = tmp();
+  git(src, 'init', '--quiet');
+  git(src, 'config', 'user.email', 'me@example.org');
+  git(src, 'config', 'user.name', 'me');
+  fs.writeFileSync(path.join(src, 'a.yaml'), DECK);
+  fs.writeFileSync(path.join(src, 'b.yaml'), 'space: it\nitems: []\n');
+  git(src, 'add', '--all');
+  git(src, 'commit', '--quiet', '-m', 'decks');
+  fs.appendFileSync(path.join(src, 'a.yaml'), '  - {key: fare, label: fare}\n');
+  fs.appendFileSync(path.join(src, 'b.yaml'), '# by hand, unfinished\n');
+  fs.writeFileSync(path.join(src, 'new.yaml'), DECK.replace(/essere|avere/g, (m) => m + '2'));
+  const { commitFile } = await import('../src/sync.ts');
+  assert.match((await commitFile([tmp(), src], path.join(src, 'a.yaml'), 'edit it/fare (laptop)', 'laptop'))!, /^committed a\.yaml/);
+  assert.match((await commitFile([src], path.join(src, 'new.yaml'), 'add it/essere2 (laptop)', 'laptop'))!, /^committed new\.yaml/);   // a new deck
+  assert.equal(await commitFile([src], path.join(src, 'a.yaml'), 'nothing changed', 'laptop'), null);
+  assert.deepEqual(git(src, 'log', '--format=%s').split('\n'), ['add it/essere2 (laptop)', 'edit it/fare (laptop)', 'decks']);
+  assert.equal(git(src, 'status', '--porcelain'), 'M b.yaml');   // the hand edit is still uncommitted
+  assert.equal(await commitFile([tmp()], path.join(src, 'a.yaml'), 'x', 'laptop'), null);   // not in a source that is a repository
 });
 
 test('the log: each device appends to its own folder, all devices and old logs are read in time order', () => {

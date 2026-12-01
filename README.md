@@ -15,12 +15,11 @@ Needs Node.js 24 or newer (it runs the TypeScript sources directly, there is no 
     cd app
     npm install
     npm link                         # puts `pauk` on your PATH
-    pauk user add NAME --admin --llm --budget 20
     # for the teacher: anthropic_api_key in ~/pauk/secrets.yaml (docs/files.md)
     pauk check                       # validate the knowledge files
     pauk start                       # prints the address, e.g. http://127.0.0.1:8642
 
-The first command creates `~/pauk/config.yaml` (nothing secret, can be shared between machines) and `~/pauk/secrets.yaml` (the API key and the logins of this machine); `config.yaml` with the example decks (`examples/`: the Greek letters and a little Italian) as its source.
+The first command creates `~/pauk/config.yaml` (nothing secret, can be shared between machines) and `~/pauk/secrets.yaml` (the API key of this machine); `config.yaml` with the example decks (`examples/`: the Greek letters and a little Italian) as its source.
 Point `sources` there at your own knowledge folders, ideally private git repositories.
 
 On macOS, let pauk run by itself instead of in a terminal:
@@ -39,12 +38,16 @@ To learn on several machines with the same progress, keep it in a private git re
     git clone git@github.com:<you>/pauk-progress.git ~/repos/pauk-progress   # an empty private repository
     # in ~/pauk/config.yaml:  progress: ~/repos/pauk-progress
     # move existing data:     ~/pauk/users/* -> ~/repos/pauk-progress/
-    pauk sync                        # pauk also syncs at start, around sessions, every 5 minutes and at exit
+    pauk sync                        # pauk also syncs at start, around sessions, every 5 minutes while no session runs and at exit
 
-For the other devices in your LAN set `listen: 0.0.0.0:8642` in `config.yaml`, add a user (`pauk user add guest --llm --budget 5`) and open the printed LAN address on the phone.
+pauk has one user and no login: whoever opens the address is you, may edit the decks and use the teacher.
+By default that is only this computer (`listen: 127.0.0.1:8642`), and pauk refuses requests that other web pages send to it.
+For the other devices in your LAN set `listen: 0.0.0.0:8642` in `config.yaml` and open the printed LAN address on the phone; do that only in a network you trust, since everyone in it can then do the same.
 From outside your LAN, use Tailscale (or another VPN) rather than opening a port.
 
-Admins can edit an item, add one to a folder or start a new folder right in the browser; pauk writes the change into the deck file and refuses changes that `pauk check` would report.
+Three ways to learn a folder: with the teacher, "Practise" (what is due and a few new items, chosen by the memory model), and "Repeat all" (every card once, due or not, the important ones first: for the days before an exam).
+An item is a question, its answer and an optional explanation; in practice the answer stays hidden until you ask for it, and the explanation until you open it.
+You can edit an item (in the folder view or with Edit below a question while practising, which updates the question on the screen), add one to a folder or start a new folder right in the browser; pauk writes the change into the deck file, refuses changes that `pauk check` would report, and commits the file if the source is a git repository.
 
     npm test                         # unit and flow tests, no API calls
     npm run check                    # type-check everything
@@ -60,10 +63,10 @@ The code is in `app/`; paths below are relative to it.
 - `src/session.ts` holds one session: the event stream, open exercises, grading (`src/grader.ts`, `src/text.ts`), practice without a teacher.
 - `src/teacher.ts` is the Claude teacher: a tool-use loop whose tools are methods of the session.
 - `src/server.ts` serves the app (`public/`) and a small JSON API; events reach the browser as server-sent events.
-- `src/edit.ts` writes the decks when an admin edits or adds an item in the browser.
+- `src/edit.ts` writes the decks when you edit or add an item in the browser.
 - `src/sync.ts` commits, pulls and pushes the progress folder when it is a git repository.
 - `src/service.ts` and `macos/PaukMenu.swift`: the login service and the menu bar item (macOS).
-- `src/cli.ts`: `pauk start | check | sync | user add | debug | service | restart`.
+- `src/cli.ts`: `pauk start | check | sync | debug | service | restart`.
 
 ## Debugging the teacher
 

@@ -10,9 +10,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { BetaMessageParam, BetaTool, BetaToolResultBlockParam, BetaContentBlockParam, BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages';
 import { apiDir, type Config } from './config.ts';
 import type { Event, Session } from './session.ts';
-import { appendItem } from './knowledge.ts';
 import { itemView, next, search, summary } from './profile.ts';
-import { norm, slug, KINDS } from './text.ts';
 import type { Exercise } from './grader.ts';
 
 const SYSTEM = fs.readFileSync(path.join(import.meta.dirname, 'prompt.md'), 'utf8');
@@ -46,10 +44,6 @@ export const TOOLS: BetaTool[] = [
   tool('explain', 'Explain the topic of an exercise, shown under it.', { exercise_id: str('id'), text: str('explanation') }, ['exercise_id', 'text']),
   tool('override', 'Correct an automatic grade (e.g. a valid synonym), with a reason.', { exercise_id: str('id'), outcomes, reason: str('why') }, ['exercise_id', 'outcomes', 'reason']),
   tool('note', 'Your memo about this learner and item, kept across sessions.', { ref: str('space/key'), text: str('what you observed') }, ['ref', 'text']),
-  tool('add_item', "Add a missing item to the learner's own items.", {
-    space: str('it, el, de, en or concepts'), kind: { enum: KINDS }, label: str('label'), gloss: str('short meaning'), body: str('longer explanation'),
-    subject: str('subject path to file it under'), distinct_from: refs('candidates you checked that are different things'),
-  }, ['space', 'kind', 'label', 'gloss']),
   tool('report', 'Report a problem with pauk or its content to the developer.', { category: { enum: ['bug', 'content', 'teacher', 'ux', 'idea'] }, text: str('what happened') }, ['category', 'text']),
   tool('end_session', 'Close the session with a summary for the learner.', { summary: str('summary') }, ['summary']),
 ];
@@ -115,7 +109,7 @@ export class Teacher {
   private async turn(): Promise<void> {
     const t = this.config.teacher;
     for (let i = 0; i < MAX_STEPS; i++) {
-      const budget = this.config.users[this.session.learner.name]?.budget ?? Infinity;   // no budget: no limit
+      const budget = this.config.teacher.budget ?? Infinity;   // no budget: no limit
       if (this.spent >= budget) {
         this.session.emit('status', { teacher: 'budget', text: `This month's teacher budget ($${budget}) is used up. Practice without a teacher still works.` });
         return;
@@ -184,18 +178,6 @@ export class Teacher {
       case 'note': {
         log.add(k, { type: 'note', item: item(a.ref).ref, text: a.text, session: s.id });
         return { ok: true };
-      }
-      case 'add_item': {
-        const key = slug(a.label);
-        const ref = `${a.space}/${key}`;
-        const dupes = [...k.items.values()].filter((i) => i.ref === ref || (i.space === a.space && norm(i.label) === norm(a.label)))
-          .filter((i) => !(a.distinct_from ?? []).includes(i.ref));
-        if (dupes.some((d) => d.ref === ref)) throw new Error(`${ref} exists already; use it`);
-        if (dupes.length) return { possible_duplicates: dupes.map((d) => itemView(k, log, d)) };
-        appendItem(s.learner.ownItems, { space: a.space, key, kind: a.kind, label: a.label, gloss: a.gloss, body: a.body, also: a.subject ? [a.subject] : undefined });
-        s.learner.reload();
-        s.emit('item_added', { from: 'teacher', ref, label: a.label });
-        return { ref };
       }
       case 'report': {
         fs.appendFileSync(path.join(s.learner.dir, 'reports.jsonl'), JSON.stringify({ t: new Date().toISOString(), session: s.id, ...a }) + '\n');

@@ -33,21 +33,11 @@
   </nav>
 </header>
 
-<main id="login" hidden>
-  <form id="login-form" class="card narrow">
-    <h2>Log in</h2>
-    <label>Name <input name="name" autocomplete="username" required></label>
-    <label>Password <input name="password" type="password" autocomplete="current-password"></label>
-    <button>Log in</button>
-    <p id="login-error" class="bad"></p>
-  </form>
-</main>
-
 <main id="browse" hidden></main>
 
 <main id="settings" hidden>
   <section class="card">
-    <h2>Account</h2>
+    <h2>You</h2>
     <p id="me" class="muted"></p>
   </section>
   <section class="card">
@@ -55,6 +45,7 @@
     <form id="settings-form">
       <label>Language of the teacher <select name="language"><option value="en">English</option><option value="de">Deutsch</option></select></label>
       <label>New items per session <input name="new_items" type="number" min="0" max="50"></label>
+      <label class="check"><input name="pauk_deck" type="checkbox"> Show the deck about pauk itself</label>
       <button>Save</button> <span id="saved" class="muted"></span>
     </form>
   </section>

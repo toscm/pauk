@@ -1,12 +1,11 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
-// pauk start | check | sync | user add | debug | service | restart  (pauk help)
+// pauk start | check | sync | debug | service | restart  (pauk help)
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline/promises';
 import { parseArgs } from 'node:util';
-import { apiDir, configPath, hashPassword, loadConfig, secretsPath, setUser } from './config.ts';
+import { apiDir, configPath, loadConfig, secretsPath } from './config.ts';
 import { loadKnowledge } from './knowledge.ts';
 import { serve } from './server.ts';
 import { restart, service } from './service.ts';
@@ -19,16 +18,14 @@ const HELP = `pauk — knowledge in text files, an LLM teacher, a local web app
   pauk start                      serve the app (address from config.yaml)
   pauk check                      validate all knowledge files (file:line)
   pauk sync                       commit, pull and push the progress folder (if it is a git repo)
-  pauk user add NAME [--admin] [--llm] [--budget USD]
-                                  add a user or change their password
-  pauk debug [--user NAME] [--session ID] [--call N]
+  pauk debug [--session ID] [--call N]
                                   what was sent to the Claude API, and what it cost
   pauk service install | uninstall
                                   macOS: run pauk at login (launchd) with a menu bar item
   pauk restart                    restart that service (or press Ctrl+Option+Cmd+P)
 
-config.yaml lives in ${configPath()} (set PAUK_HOME to move it), the learning data in ${config.progress}.
-The API key and the logins are in ${secretsPath()}.`;
+config.yaml lives in ${configPath()} (set PAUK_HOME to move it), the learning data in ${path.join(config.progress, config.user)}.
+The API key is in ${secretsPath()}. There is no login: whoever can reach the address is the user.`;
 
 // the API key from secrets.yaml, for the Anthropic SDK (the shell's environment wins)
 if (config.apiKey && !process.env.ANTHROPIC_API_KEY) process.env.ANTHROPIC_API_KEY = config.apiKey;
@@ -37,7 +34,7 @@ const [cmd, sub, ...rest] = process.argv.slice(2);
 
 if (cmd === 'start') {
   const [host, port] = config.listen.split(':');
-  if (!Object.keys(config.users).length) console.log('No users yet: run `pauk user add NAME` first.');
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) console.log(`pauk has no login: everyone who can reach ${config.listen} can learn as you, edit the decks and use the teacher.`);
   if (!process.env.ANTHROPIC_API_KEY) console.log(`No API key (anthropic_api_key in ${secretsPath()}): practice works, the teacher does not.`);
   const sync = new Sync(config.progress, config.device);
   if (sync.enabled) console.log(describe(await sync.run('pauk start'), config.progress));
@@ -69,29 +66,19 @@ if (cmd === 'start') {
     console.log(describe(r, config.progress));
     process.exitCode = r.error ? 1 : 0;
   }
-} else if (cmd === 'user' && sub === 'add' && rest[0]) {
-  const { values: o } = parseArgs({ args: rest.slice(1), options: { admin: { type: 'boolean' }, llm: { type: 'boolean' }, budget: { type: 'string' } } });
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const pw = await rl.question(`Password for ${rest[0]}: `);
-  rl.close();
-  setUser(rest[0], {
-    password: hashPassword(pw),
-    ...(o.admin ? { admin: true } : {}), ...(o.llm ? { llm: true } : {}), ...(o.budget ? { budget: Number(o.budget) } : {}),
-  });
-  console.log(`saved ${rest[0]} in ${secretsPath()}`);
 } else if (cmd === 'service') {
   service(sub);
 } else if (cmd === 'restart') {
   restart();
 } else if (cmd === 'debug') {
-  debug(parseArgs({ args: [sub, ...rest].filter(Boolean), options: { user: { type: 'string' }, session: { type: 'string' }, call: { type: 'string' } } }).values);
+  debug(parseArgs({ args: [sub, ...rest].filter(Boolean), options: { session: { type: 'string' }, call: { type: 'string' } } }).values);
 } else {
   console.log(HELP);
 }
 
 // List the API calls of a session, or show one call in full.
-function debug(o: { user?: string; session?: string; call?: string }): void {
-  const user = o.user ?? Object.keys(config.users)[0];
+function debug(o: { session?: string; call?: string }): void {
+  const user = config.user;
   const dir = apiDir(user, config.home);
   const calls = (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [])
     .flatMap((f) => fs.readFileSync(path.join(dir, f), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)));

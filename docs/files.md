@@ -7,11 +7,12 @@ Change it first, then the code (`app/`).
 There are two kinds of files:
 
 - Knowledge files are written by people: YAML decks and Markdown items in source folders.
-  pauk writes them only when an admin edits or adds an item or a folder in the app (`app/src/edit.ts`): it changes just that item in its deck, keeps the rest of the file as it was, and undoes any change that would add a problem `pauk check` reports.
-  The app does not write Markdown items, cards, links or the decks that ship with pauk (`app/knowledge/`); those are edited in an editor.
+  pauk writes them only when you edit or add an item or a folder in the app (`app/src/edit.ts`): it changes just that item in its deck, keeps the rest of the file as it was, and undoes any change that would add a problem `pauk check` reports.
+  The app does not write Markdown items, links or the decks that ship with pauk (`app/knowledge/`); those are edited in an editor.
+  When the source folder is the top of a git repository, pauk commits the file it changed at once (only that file, as `edit <item> (<device>)`) and pushes if the branch has an upstream; it never pulls there, and a refused push is printed and left to you.
 
-- User files are written by pauk: the learning log, settings, transcripts and the API log of each user.
-  The users' learning data can live in its own folder, a git repository that pauk syncs between devices (see [Progress and sync](#progress-and-sync)).
+- User files are written by pauk: the learning log, settings, transcripts and the API log.
+  The learning data can live in its own folder, a git repository that pauk syncs between devices (see [Progress and sync](#progress-and-sync)).
 
 ## Knowledge sources
 
@@ -54,13 +55,13 @@ also: [italian/core]         # optional, extra subjects for every item
 items:
   - key: parlare             # required; space/key is the identity
     kind: word               # word form phrase rule symbol term fact paper skill other
-    label: parlare           # Markdown
-    gloss: to speak          # one line
-    body: |                  # optional, longer Markdown
+    label: parlare           # the word, term or question (Markdown)
+    gloss: to speak          # its meaning: the answer (Markdown, short)
+    body: |                  # optional explanation, longer Markdown
       Regular -are verb.
     priority: 90             # 0..100, default 50: what to introduce first
     level: 1                 # optional difficulty level
-    mnemonic: "(de) ..."     # optional memory aid, shown when introduced
+    mnemonic: "(de) ..."     # optional memory aid, shown with the explanation
     anecdote: ...            # optional true story that makes it stick
     attrs: {pos: verb}       # optional, free-form
     aliases: [old-key]       # old keys (or space/key) that now mean this item
@@ -68,7 +69,7 @@ items:
     part_of: []
     related: []
     also: [italian/a1]
-    cards:                   # exercises for this item
+    cards:                   # optional: exercises for this item
       - {type: text, q: "Translate to Italian: **to speak**", answer: [parlare]}
       - {type: mc, q: "Which verb means *to speak*?", answer: [parlare], wrong: [partire, pensare]}
       - {type: match, q: "Match the forms", pairs: [[io, parlo], [tu, parli]]}
@@ -76,6 +77,20 @@ items:
       - {type: text, q: "...", answer: [...], items: [it/present-are]}   # also evidence for another item
 cards: []                    # optional cards outside an item; they need `items`
 ```
+
+- An item without `cards` is a card itself: its `label` is the question and its `gloss` the answer (a recall card), with `body` as the explanation.
+  That is all a deck of questions and answers needs:
+
+  ```yaml
+  - key: krebs-cycle-where
+    label: Where in the cell does the citric acid cycle run?
+    gloss: In the mitochondrial matrix.
+    body: optional, longer explanation
+  ```
+
+  Write `cards` when an item needs several questions, or ones pauk grades itself (text, mc, match); then only those are asked.
+
+- In practice the answer of a recall card is hidden until the learner reveals it, and the explanation (`body`, `mnemonic`, `anecdote`) stays closed below it until it is opened.
 
 - `answer` is the list of accepted answers (text), the correct options (mc, several allowed), or the reference (recall).
 
@@ -147,16 +162,14 @@ In the pauk home (`~/pauk`, or `$PAUK_HOME`), the files of this machine:
 
     ~/pauk/
       config.yaml                 # sources, teacher settings, prices, progress folder: nothing secret, shareable
-      secrets.yaml                # the API key and the users' logins (private, never shared)
-      logins.json                 # login cookies (private)
+      secrets.yaml                # the API key (private, never shared)
       api/tobi/2026-10.jsonl      # every Claude API call: usage, cost, with debug the full bodies
 
-In the progress folder (`progress` in `config.yaml`, by default `users/` in the pauk home), one folder per user:
+In the progress folder (`progress` in `config.yaml`, by default `users/` in the pauk home), the folder of the user:
 
     users/tobi/
       log/macbook/2026-10.jsonl   # the learning log, one folder per device, one file per month
-      items.yaml                  # items the teacher added (pauk appends; edit freely)
-      settings.yaml               # language, new items per session, favorite subjects
+      settings.yaml               # language, new items per session, favorite subjects, whether pauk's own deck shows
       sessions/2026-10-29T14-03-11.jsonl   # chat transcripts, one event per line; their start events also rank recently used subjects first in Search
       reports.jsonl               # problems the teacher reported
 
@@ -169,42 +182,48 @@ pauk moves an `api/` folder it finds in a user's folder (from earlier versions) 
 format: 1
 listen: 127.0.0.1:8642        # 0.0.0.0:8642 serves the LAN
 sources: [~/repos/pauk-content, ~/projects/my-project/pauk-cards]
-teacher: {model: claude-opus-5-5, effort: medium, debug: true}
+teacher: {model: claude-opus-5-5, effort: medium, debug: true, budget: 20}
 prices:                       # USD per million tokens: input, output, cache read, cache write
   claude-opus-5-5: [4, 20, 0.2, 5]
 progress: ~/repos/pauk-progress   # optional, default users/ in the pauk home
+user: tobi                    # optional, see below
 device: macbook               # optional, default the host name
 ```
 
 - `config.yaml` holds nothing secret, so it can be shown, shared and kept in a (dotfiles) repository that links the same file on every machine.
   Paths starting with `~/` work on every system; on macOS and Windows, `~/repos` and `~/Repos` are the same folder.
 
-- `progress`: the folder with one folder per user; a git repository there is synced (below).
+- `progress`: the folder that holds the user's folder; a git repository there is synced (below).
 
-- `device`: this machine's name in the log (`log/<device>/`); lower case letters, digits and `-` (others become `-`).
+- `user`: the name of that folder.
+  pauk has one user and no login: whoever reaches the address in `listen` is that user and may learn, edit the decks and use the teacher.
+  Without `user`, pauk takes the only folder in the progress folder, and if there is none (or several) the login name of the machine.
+
+- `teacher.budget`: USD per calendar month for the teacher, after which only practice without it works (none: no limit).
+  It counts the calls of this machine (its `api/` folder), since API logs are not synced.
+
+- `listen`: `127.0.0.1:8642` serves this computer only.
+  `0.0.0.0:8642` serves every device in the network, without a login, so use it only in a network you trust.
+  In both cases pauk answers only requests of its own page: the `Host` must be an IP address, `localhost` or the machine's name, and a request that names another origin is refused, so that other web pages open in your browser cannot call it.
+
+- `device`: this machine's name in the log (`log/<device>/`); lower case letters, digits and `-` (others become `-`), cut at the first dot, so the host name without the suffix of the network it is in.
   Leave it out of a shared `config.yaml`: the host name differs per machine by itself.
 
 ### secrets.yaml
 
-The secrets of this machine: the API key and the logins.
+The secret of this machine: the API key.
 pauk creates it with a placeholder key; it is private (`chmod 600`), and never committed, copied or shared.
 
 ```yaml
 anthropic_api_key: sk-ant-...   # from https://platform.claude.com → Settings → API keys
-users:
-  tobi: {password: "scrypt$...", admin: true, llm: true, budget: 20}
-  guest: {password: "scrypt$...", llm: true, budget: 5}
 ```
 
 - `anthropic_api_key`: the Claude API key for the teacher; `ANTHROPIC_API_KEY` set in the shell wins over it.
 
-- `users`: written by `pauk user add NAME [--admin] [--llm] [--budget USD]` (it asks for the password and stores a salted scrypt hash).
-  Each machine has its own logins, so a new machine needs one `pauk user add`.
+- Without a key the teacher is not offered; practice works.
 
-- `llm` allows the Claude teacher; `budget` is USD per calendar month, after which only practice without a teacher works (no `budget`: no limit).
-  The budget counts the calls of this machine (its `api/` folder), since API logs are not synced.
-
-- Earlier versions kept the users in `config.yaml` and the key in `.env`; pauk moves both into `secrets.yaml` on its first start after the update and deletes `.env`.
+- Earlier versions had logins (`users:` in `config.yaml`, later in `secrets.yaml`, and `logins.json`) and kept the key in `.env`.
+  On its first start after the update pauk removes the logins, moves the key into `secrets.yaml` and deletes `.env`; if a login had a budget, it says so, and you set `teacher.budget`.
 
 ### The learning log
 
@@ -243,26 +262,27 @@ pauk reads the files of all device folders (and files directly in `log/`, writte
 
 ## Progress and sync
 
-The progress folder (`progress` in `config.yaml`) holds the users' learning data.
+The progress folder (`progress` in `config.yaml`) holds the learning data.
 To share it between devices, make it a clone of a private git repository, e.g. `github.com/<you>/pauk-progress`, and point `progress` to it on every device.
 There is no switch: pauk syncs the folder when it is the top of a git repository (it has a `.git`).
 
 - pauk commits what it wrote, and if the branch has an upstream it pulls (with rebase) and pushes.
   In a fresh clone of an empty repository, the first sync pushes and sets the upstream.
 
-- When: at `pauk start`, before and after each session, every 5 minutes while pauk runs, and when pauk is stopped (Ctrl+C, the login service).
+- When: at `pauk start`, before and after each session, every 5 minutes while no session runs, and when pauk is stopped (Ctrl+C, the login service).
+  Each time pauk commits only if something changed.
   `pauk sync` does the same by hand.
 
 - Commit messages name the reason and the device, e.g. `session 2026-11-12T08-30-00: tobi (macbook)`.
 
-- No conflicts: every device writes its own log folder; pauk writes a `.gitattributes` that merges the other append-only files (`*.jsonl`, `items.yaml`) by keeping the lines of both sides and keeps LF line endings on every system; for anything else (`settings.yaml`) the device that syncs last wins.
+- No conflicts: every device writes its own log folder; pauk writes a `.gitattributes` that merges the other append-only files (`*.jsonl`) by keeping the lines of both sides and keeps LF line endings on every system; for anything else (`settings.yaml`) the device that syncs last wins.
 
 - If a sync fails (offline, no access), pauk prints why and goes on; the next sync catches up.
   git must not ask for a password: use an SSH key or a credential helper.
 
-- After changes of other devices arrived, pauk reads a user's files again, unless that user is in a session (then after it).
+- After changes of other devices arrived, pauk reads the user's files again, unless a session is running (then after it).
 
-Not synced by pauk, since they belong to one machine: `secrets.yaml`, `logins.json` and the API logs in the pauk home.
+Not synced by pauk, since they belong to one machine: `secrets.yaml` and the API logs in the pauk home.
 `config.yaml` is not synced by pauk either, but it can be shared through a dotfiles repository (it holds nothing secret).
 
 Compaction (not in version 1): older months may later be folded into one file per year, holding a checkpoint of every item's state (labelled with the memory model version) plus monthly counts per item.

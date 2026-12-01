@@ -39,6 +39,7 @@ h2 { font-size: 1.1rem; margin: 0 0 0.6rem; }
 label { display: block; margin: 0.5rem 0; }
 input, select, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 0.5rem; max-width: 100%; }
 label input, label select { display: block; width: 100%; margin-top: 0.2rem; }
+label.check input { display: inline; width: auto; margin: 0 0.4rem 0 0; }
 textarea { width: 100%; resize: vertical; }
 button { font: inherit; cursor: pointer; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); border-radius: 6px; padding: 0.4rem 0.9rem; }
 button.secondary, button.option { background: transparent; color: var(--text); border-color: var(--line); }
@@ -85,6 +86,14 @@ header #tabs { display: flex; gap: 0.25rem; }
 .md img { max-width: 100%; }
 .item-card { border-left: 4px solid var(--accent); background: var(--panel); padding: 0.6rem 0.9rem; border-radius: 6px; }
 .item-card > * + * { margin-top: 0.4rem; }
+.exercise details.more { margin-top: 0.6rem; }
+.exercise details.more > summary { cursor: pointer; }
+.exercise details.more > * + * { margin-top: 0.4rem; }
+button.help { width: 1.3rem; height: 1.3rem; padding: 0; border-radius: 50%; font-size: 0.75rem; line-height: 1; background: none; border: 1px solid var(--line); color: var(--muted); vertical-align: baseline; }
+.help-text { display: block; margin-top: 0.25rem; color: var(--muted); }
+.exercise > button.link { margin-top: 0.5rem; }
+.exercise > button.link + button.link { margin-left: 1rem; }
+.exercise + .item-form { border: 1px solid var(--line); border-radius: 10px; }
 .exercise { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 0.8rem 1rem; }
 .exercise.good, .exercise.easy { border-color: var(--ok); }
 .exercise.hard { border-color: var(--partial); }

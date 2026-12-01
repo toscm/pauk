@@ -1,7 +1,6 @@
 // Knowledge files: YAML decks and Markdown items in source folders,
 // read into an in-memory index. pauk writes them only when someone edits or
-// adds an item in the app (src/edit.ts) and when a user's own items.yaml
-// grows. docs/files.md is the format contract.
+// adds an item in the app (src/edit.ts). docs/files.md is the format contract.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -60,13 +59,15 @@ export function emptyKnowledge(): Knowledge {
 }
 
 // Load every source folder (in order) into one index, then resolve links.
-export function loadKnowledge(roots: string[], k = emptyKnowledge()): Knowledge {
+// Sources in `skip` keep their place (their number in /files/<n>/) but are not read.
+export function loadKnowledge(roots: string[], k = emptyKnowledge(), skip: string[] = []): Knowledge {
   for (const root of roots) {
     if (!fs.existsSync(root)) {
       k.errors.push({ where: root, message: 'source folder does not exist' });
       continue;
     }
     const n = k.media.push(root) - 1;
+    if (skip.includes(root)) continue;
     const manifest = path.join(root, 'pauk.yaml');
     if (fs.existsSync(manifest)) {
       const format = YAML.parse(fs.readFileSync(manifest, 'utf8'))?.format;
@@ -233,6 +234,13 @@ function link(k: Knowledge): Knowledge {
       else if (!item.cards.includes(card)) item.cards.push(card);
     }
   }
+  // An item without a card is one itself: its label is the question, its gloss the answer.
+  for (const item of k.items.values()) {
+    if (item.cards.length || !item.gloss) continue;
+    const card: Card = { id: `${item.ref}#auto`, type: 'recall', q: item.label, answer: [item.gloss], wrong: [], pairs: [], items: [item.ref] };
+    k.cards.set(card.id, card);
+    item.cards.push(card);
+  }
   for (const item of k.items.values()) {
     for (const l of item.links) {
       const to = resolve(k, l.to);
@@ -269,11 +277,4 @@ export function inSubject(item: Item, subject: string | undefined): boolean {
 function strings(v: unknown): string[] {
   if (v == null) return [];
   return (Array.isArray(v) ? v : [v]).map(String);
-}
-
-// Append an item to a user's own items.yaml (the only file pauk writes).
-export function appendItem(file: string, item: Record<string, unknown>): void {
-  if (!fs.existsSync(file)) fs.writeFileSync(file, '# Items your teacher added. Edit, move or delete them freely.\nitems:\n');
-  const block = YAML.stringify([item], { lineWidth: 0 }).replace(/^/gm, '  ').trimEnd();
-  fs.appendFileSync(file, block + '\n');
 }

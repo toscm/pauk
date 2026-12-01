@@ -11,7 +11,8 @@ import { loadKnowledge, type Item, type Knowledge } from './knowledge.ts';
 import { KINDS, refError } from './text.ts';
 
 export const FIELDS = ['kind', 'label', 'gloss', 'body', 'mnemonic', 'anecdote', 'priority', 'level'] as const;
-export type Fields = Partial<Record<(typeof FIELDS)[number], string | number | null>>;
+export type CardFields = { type?: string; q?: string; answer?: string };   // answer: a list as one entry per line
+export type Fields = Partial<Record<(typeof FIELDS)[number], string | number | null>> & { cards?: CardFields[] };
 
 const MAX_ITEMS = 12;
 // as the decks are written by hand: no line wrapping, [a, b] without padding
@@ -30,7 +31,9 @@ export function notEditable(sources: string[], item: Item): string | null {
 export function itemSource(item: Item): Fields {
   const { node } = locate(item);
   const raw = node.toJSON() as Record<string, unknown>;
-  return Object.fromEntries(FIELDS.filter((f) => raw[f] != null).map((f) => [f, raw[f] as string | number]));
+  const cards = (Array.isArray(raw.cards) ? raw.cards as Record<string, unknown>[] : []).map((c) => ({
+    type: String(c.type ?? ''), q: String(c.q ?? ''), answer: Array.isArray(c.answer) ? c.answer.join('\n') : String(c.answer ?? '') }));
+  return { ...Object.fromEntries(FIELDS.filter((f) => raw[f] != null).map((f) => [f, raw[f] as string | number])), ...(cards.length ? { cards } : {}) };
 }
 
 export function updateItem(sources: string[], item: Item, fields: Fields): void {
@@ -38,6 +41,7 @@ export function updateItem(sources: string[], item: Item, fields: Fields): void 
   if (reason) throw new Error(reason);
   const { doc, node } = locate(item);
   apply(doc, node, clean(fields));
+  applyCards(doc, node, fields.cards);
   write(sources, item.file, doc.toString(FORMAT));
 }
 
@@ -51,6 +55,7 @@ export function addItem(sources: string[], k: Knowledge, subject: string, fields
   const space = String(doc.get('space') ?? 'concepts');
   const node = doc.createNode({ key: uniqueKey(k, space, String(fields.label ?? '')) }) as YAMLMap;
   apply(doc, node, clean(fields));
+  applyCards(doc, node, fields.cards);
   const items = doc.get('items');
   if (!isSeq(items)) throw new Error(`${file} has no items list`);
   items.items.push(node);
@@ -74,6 +79,7 @@ export function addFolder(sources: string[], k: Knowledge, parent: string, name:
   const doc = new YAML.Document({ space, items: [] });
   const node = doc.createNode({ key: uniqueKey(k, space, String(fields.label ?? '')) }) as YAMLMap;
   apply(doc, node, clean(fields));
+  applyCards(doc, node, fields.cards);
   (doc.get('items') as YAML.YAMLSeq).items.push(node);
   fs.mkdirSync(dir, { recursive: true });
   write(sources, file, doc.toString(FORMAT));
@@ -129,6 +135,49 @@ function apply(doc: Document, node: YAMLMap, f: Fields): void {
       }
     }
   }
+}
+
+// The item's own cards by position: a changed question or answer is written
+// into the card as it stands (its type, wrong options and pairs stay); an
+// entry past the last card adds a recall card. Unchanged text is not touched.
+function applyCards(doc: Document, node: YAMLMap, cards: CardFields[] | undefined): void {
+  if (!Array.isArray(cards)) return;
+  const text = (v: unknown) => String(v ?? '').replace(/\r\n/g, '\n').trim();
+  const setText = (card: YAMLMap, key: string, value: string) => {
+    const old = card.get(key, true);
+    if (YAML.isScalar(old) && String(old.value) === value) return;
+    const v = YAML.isScalar(old) ? old : (doc.createNode(value) as Scalar);
+    v.value = value;
+    if (value.includes('\n')) v.type = Scalar.BLOCK_LITERAL;
+    else if (v.type === Scalar.BLOCK_LITERAL || v.type === Scalar.BLOCK_FOLDED) v.type = undefined;
+    card.set(key, v);
+  };
+  let seq = node.get('cards');
+  cards.forEach((c, i) => {
+    const q = text(c.q), answer = text(c.answer);
+    const card = isSeq(seq) ? seq.items[i] : undefined;
+    if (isMap(card)) {
+      if (!q) throw new Error(`Card ${i + 1} needs a question.`);
+      setText(card, 'q', q);
+      const old = card.get('answer', true);
+      if (card.get('type') === 'match') return;
+      if (!answer) throw new Error(`Card ${i + 1} needs an answer.`);
+      if (isSeq(old)) {
+        const lines = answer.split('\n').map((l) => l.trim()).filter(Boolean);
+        if (JSON.stringify(old.toJSON().map(String)) === JSON.stringify(lines)) return;
+        const list = doc.createNode(lines) as YAML.YAMLSeq;
+        list.flow = old.flow;
+        card.set('answer', list);
+      } else setText(card, 'answer', answer);
+    } else if (q || answer) {
+      if (!q || !answer) throw new Error('A new card needs a question and an answer.');
+      if (!isSeq(seq)) node.set('cards', (seq = doc.createNode([])));
+      const fresh = doc.createNode({ type: 'recall' }) as YAMLMap;
+      setText(fresh, 'q', q);
+      setText(fresh, 'answer', answer);
+      (seq as YAML.YAMLSeq).items.push(fresh);
+    }
+  });
 }
 
 // Write a deck and check all sources; undo the write if it made things worse.

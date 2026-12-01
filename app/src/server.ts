@@ -4,15 +4,16 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import crypto from 'node:crypto';
+import net from 'node:net';
+import os from 'node:os';
 import { stripTypeScriptTypes } from 'node:module';
 import YAML from 'yaml';
-import { apiDir, checkPassword, loadConfig, userDir, type Config } from './config.ts';
+import { apiDir, loadConfig, userDir, type Config } from './config.ts';
 import { Learner, Session } from './session.ts';
 import { Teacher, monthSpend } from './teacher.ts';
 import { itemsIn, itemView, subjects, usage } from './profile.ts';
 import { addFolder, addItem, itemSource, notEditable, updateItem } from './edit.ts';
-import { describe, Sync, type SyncResult } from './sync.ts';
+import { commitFile, describe, Sync, type SyncResult } from './sync.ts';
 
 const APP = path.join(import.meta.dirname, '..', 'public');
 const MODULES = path.join(import.meta.dirname, '..', 'node_modules');
@@ -25,11 +26,15 @@ const TYPES: Record<string, string> = {
 
 // `sync` (src/sync.ts) runs before and after each session and every few
 // minutes; the caller runs it at startup and shutdown.
+//
+// There is no login: pauk has one user (config.user), and whoever reaches
+// the server is that user. What it does check is that a request comes from
+// its own page: other web pages open in the same browser must not be able
+// to call the API (`trusted`).
 export function serve(config: Config = loadConfig(), sync = new Sync(config.progress, config.device)): http.Server {
-  const loginFile = path.join(config.home, 'logins.json');   // login cookie -> user name, survives restarts
-  const tokens = new Map<string, string>(fs.existsSync(loginFile) ? Object.entries(JSON.parse(fs.readFileSync(loginFile, 'utf8'))) : []);
-  const learners = new Map<string, Learner>();
-  const sessions = new Map<string, Session>();   // user name -> current session
+  const name = config.user;
+  let me: Learner | null = null;
+  let session: Session | null = null;
   let stale = false;
 
   // Knowledge files edited while pauk runs are re-read on the next request.
@@ -37,88 +42,91 @@ export function serve(config: Config = loadConfig(), sync = new Sync(config.prog
     if (fs.existsSync(root)) fs.watch(root, { recursive: true }, () => (stale = true));
   }
 
-  const learner = (name: string) => {
+  const learner = () => {
     if (stale) {
-      learners.forEach((l) => l.reload());
+      me?.reload();
       stale = false;
     }
-    if (!learners.has(name)) learners.set(name, new Learner(name, userDir(name, config.progress), config));
-    return learners.get(name)!;
+    return (me ??= new Learner(name, userDir(name, config.progress), config));
   };
 
-  // After other devices' progress arrived, learners without a running
-  // session are read again from the files on their next request.
+  // After other devices' progress arrived, the learner is read again from
+  // the files on the next request, unless a session is running.
   const synced = (r: SyncResult) => {
     if (r.error || r.pulled) console.log(describe(r, config.progress));
-    if (!r.pulled) return;
-    for (const name of [...learners.keys()]) if (sessions.get(name)?.ended !== false) learners.delete(name);
+    if (r.pulled && session?.ended !== false) me = null;
   };
-  sync.every(synced);
+  sync.every(synced, () => session?.ended === false);
 
-  const routes: Record<string, (name: string, body: any, req: http.IncomingMessage, res: http.ServerResponse) => unknown> = {
-    'GET /api/me': (name) => {
-      const u = config.users[name];
-      const l = learner(name);
+  const hasKey = () => !!process.env.ANTHROPIC_API_KEY || !!config.apiKey;
+
+  const routes: Record<string, (body: any, req: http.IncomingMessage, res: http.ServerResponse) => unknown> = {
+    'GET /api/me': () => {
+      const l = learner();
       const k = l.knowledge;
-      return { name, admin: !!u.admin, llm: !!u.llm, budget: u.budget ?? null, spent: monthSpend(apiDir(name, config.home)), settings: l.settings,
-        session: sessions.get(name)?.ended === false ? sessions.get(name)!.id : null,
-        problems: u.admin ? { errors: k.errors.length, warnings: k.warnings.length } : undefined };
+      return { name, teacher: hasKey(), budget: config.teacher.budget ?? null, spent: monthSpend(apiDir(name, config.home)), settings: l.settings,
+        session: session?.ended === false ? session.id : null,
+        problems: { errors: k.errors.length, warnings: k.warnings.length } };
     },
-    'GET /api/subjects': (name) => {
-      const l = learner(name);
+    'GET /api/subjects': () => {
+      const l = learner();
       return subjects(l.knowledge, l.log, l.settings.favorites, usage(path.join(l.dir, 'sessions')));
     },
-    'GET /api/items': (name, b) => itemsIn(learner(name).knowledge, learner(name).log, String(b.subject ?? '')),
-    'GET /api/item': (name, b) => {
-      const l = learner(name);
+    'GET /api/items': (b) => itemsIn(learner().knowledge, learner().log, String(b.subject ?? '')),
+    'GET /api/item': (b) => {
+      const l = learner();
       const item = l.knowledge.items.get(String(b.ref));
       if (!item) throw new HttpError(404, 'no such item');
       const { cards, history: _h, links: _l, ...view } = itemView(l.knowledge, l.log, item, true) as Record<string, any>;
       return { ...view, cards: cards.length };
     },
-    // editing knowledge (admins only): src/edit.ts writes the deck files
-    'GET /api/item/source': (name, b) => {
-      const item = editableItem(name, b.ref);
+    // editing knowledge: src/edit.ts writes the deck files
+    'GET /api/item/source': (b) => {
+      const item = itemOf(b.ref);
       const locked = notEditable(config.sources, item);
       return { ref: item.ref, locked, fields: locked ? null : itemSource(item) };
     },
-    'PUT /api/item': (name, b) => {
-      updateItem(config.sources, editableItem(name, b.ref), b.fields ?? {});
+    'PUT /api/item': (b) => {
+      const item = itemOf(b.ref);
+      updateItem(config.sources, item, b.fields ?? {});
       stale = true;
-      return { ref: b.ref };
+      learner();   // read the change now, so that
+      if (session?.ended === false) session.refresh(item.ref);   // a question on the screen shows it at once
+      saved(item.ref, 'edit');
+      return { ref: item.ref };
     },
-    'POST /api/item': (name, b) => {
-      editableItem(name);
-      const ref = addItem(config.sources, learner(name).knowledge, String(b.subject ?? ''), b.fields ?? {});
+    'POST /api/item': (b) => {
+      const ref = addItem(config.sources, learner().knowledge, String(b.subject ?? ''), b.fields ?? {});
       stale = true;
+      saved(ref, 'add');
       return { ref };
     },
-    'POST /api/folder': (name, b) => {
-      editableItem(name);
-      const out = addFolder(config.sources, learner(name).knowledge, String(b.parent ?? ''), String(b.name ?? ''), b.fields ?? {});
+    'POST /api/folder': (b) => {
+      const out = addFolder(config.sources, learner().knowledge, String(b.parent ?? ''), String(b.name ?? ''), b.fields ?? {});
       stale = true;
+      saved(out.ref, 'add');
       return out;
     },
-    'PUT /api/favorites': (name, b) => {
-      const l = learner(name);
+    'PUT /api/favorites': (b) => {
+      const l = learner();
       const p = String(b.path ?? '');
       l.settings.favorites = b.on ? [...new Set([...l.settings.favorites, p])] : l.settings.favorites.filter((f) => f !== p);
       fs.writeFileSync(path.join(l.dir, 'settings.yaml'), YAML.stringify(l.settings));
       return { favorites: l.settings.favorites };
     },
-    'POST /api/session': async (name, b) => {
-      sessions.get(name)?.end();
+    'POST /api/session': async (b) => {
+      session?.end();
       if (sync.enabled) synced(await sync.run(`session start: ${name}`));   // start from the newest progress
-      const teacher = !!b.teacher && !!config.users[name].llm;
-      const s = new Session(learner(name), { subject: b.subject || undefined, teacher, minutes: b.minutes });
+      const teacher = !!b.teacher && hasKey();
+      const s = new Session(learner(), { subject: b.subject || undefined, teacher, minutes: b.minutes, all: !teacher && !!b.all });
       if (teacher) new Teacher(s, config);
       s.onClose = () => void sync.run(`session ${s.id}: ${name}`).then(synced);
-      sessions.set(name, s);
+      session = s;
       s.start();
       return { id: s.id, teacher };
     },
-    'GET /api/session/events': (name, _b, req, res) => {
-      const s = sessions.get(name);
+    'GET /api/session/events': (_b, req, res) => {
+      const s = session;
       if (!s) throw new HttpError(404, 'no session');
       const after = Number(new URL(req.url!, 'http://x').searchParams.get('after') ?? 0);
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
@@ -128,54 +136,46 @@ export function serve(config: Config = loadConfig(), sync = new Sync(config.prog
       req.on('close', () => s.listeners.delete(send));
       return undefined;   // the stream stays open
     },
-    'POST /api/session/message': (name, b) => current(name).message(String(b.text ?? '')),
-    'POST /api/session/answer': (name, b) => current(name).answer(b.id, b.resp ?? {}),
-    'POST /api/session/reveal': (name, b) => current(name).reveal(b.id),
-    'POST /api/session/explain': (name, b) => current(name).askExplain(b.id),
-    'POST /api/session/end': (name) => current(name).end(),
-    'PUT /api/settings': (name, b) => {
-      const l = learner(name);
-      l.settings = { ...l.settings, ...pick(b, ['language', 'new_items']) };
+    'POST /api/session/message': (b) => current().message(String(b.text ?? '')),
+    'POST /api/session/answer': (b) => current().answer(b.id, b.resp ?? {}),
+    'POST /api/session/reveal': (b) => current().reveal(b.id),
+    'POST /api/session/explain': (b) => current().askExplain(b.id),
+    'POST /api/session/end': () => current().end(),
+    'PUT /api/settings': (b) => {
+      const l = learner();
+      l.settings = { ...l.settings, ...pick(b, ['language', 'new_items', 'pauk_deck']) };
       fs.writeFileSync(path.join(l.dir, 'settings.yaml'), YAML.stringify(l.settings));
+      stale = true;   // pauk_deck decides which sources are read
       return l.settings;
     },
   };
 
-  // checks that the user may edit; with a ref, the item to edit
-  const editableItem = (name: string, ref?: unknown) => {
-    if (!config.users[name].admin) throw new HttpError(403, 'only an admin may edit knowledge');
-    if (ref === undefined) return undefined as never;
-    const item = learner(name).knowledge.items.get(String(ref));
+  // The app wrote a deck: commit that file in its source's repository (src/sync.ts).
+  const saved = (ref: string, what: string) => {
+    const file = learner().knowledge.items.get(ref)?.file;
+    if (file) void commitFile(config.sources, file, `${what} ${ref} (${config.device})`, config.device).then((did) => did && console.log(did));
+  };
+
+  const itemOf = (ref: unknown) => {
+    const item = learner().knowledge.items.get(String(ref));
     if (!item) throw new HttpError(404, 'no such item');
     return item;
   };
 
-  const current = (name: string) => {
-    const s = sessions.get(name);
-    if (!s || s.ended) throw new HttpError(409, 'no running session');
-    return s;
+  const current = () => {
+    if (!session || session.ended) throw new HttpError(409, 'no running session');
+    return session;
   };
 
   return http.createServer(async (req, res) => {
     const url = new URL(req.url!, 'http://x');
     try {
+      if (!trusted(req)) throw new HttpError(403, 'pauk answers only its own page, opened by its address');
       if (!url.pathname.startsWith('/api/')) return sendFile(res, url.pathname, config);
       const body = req.method === 'GET' ? Object.fromEntries(url.searchParams) : await readJson(req);
-      if (url.pathname === '/api/login') {
-        const u = config.users[body.name];
-        if (!u || !checkPassword(String(body.password ?? ''), u.password)) throw new HttpError(401, 'wrong name or password');
-        const token = crypto.randomBytes(24).toString('hex');
-        tokens.set(token, body.name);
-        fs.writeFileSync(loginFile, JSON.stringify(Object.fromEntries(tokens)), { mode: 0o600 });
-        res.setHeader('set-cookie', `pauk=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
-        return json(res, 200, { ok: true });
-      }
-      const token = /(?:^|; )pauk=([0-9a-f]+)/.exec(req.headers.cookie ?? '')?.[1];
-      const name = token ? tokens.get(token) : undefined;
-      if (!name || !config.users[name]) throw new HttpError(401, 'please log in');
       const route = routes[`${req.method} ${url.pathname}`];
       if (!route) throw new HttpError(404, 'no such endpoint');
-      const out = await route(name, body, req, res);
+      const out = await route(body, req, res);
       if (!res.headersSent) json(res, 200, out ?? { ok: true });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 400;
@@ -183,6 +183,24 @@ export function serve(config: Config = loadConfig(), sync = new Sync(config.prog
       if (!res.headersSent) json(res, status, { error: err instanceof Error ? err.message : String(err) });
     }
   });
+}
+
+// Without a login, the browser is the weak point: any web page could send
+// requests to http://127.0.0.1:8642. Two checks keep other pages out:
+// - the Host header must be an IP address, localhost or this machine's name,
+//   never a foreign domain pointed at this machine (DNS rebinding);
+// - a request that names its origin (browsers do, for everything but plain
+//   navigation) must come from pauk's own page.
+export function trusted(req: http.IncomingMessage): boolean {
+  const host = String(req.headers.host ?? '').toLowerCase();
+  const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  const own = os.hostname().toLowerCase();
+  const local = hostname === 'localhost' || net.isIP(hostname) !== 0 || hostname === own || hostname === own.replace(/\..*$/, '') || hostname === `${own.replace(/\..*$/, '')}.local`;
+  if (!local) return false;
+  const origin = req.headers.origin;
+  if (origin !== undefined && origin !== `http://${host}`) return false;
+  const site = req.headers['sec-fetch-site'];
+  return site === undefined || site === 'same-origin' || site === 'none';
 }
 
 class HttpError extends Error {

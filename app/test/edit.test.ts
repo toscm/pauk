@@ -23,13 +23,31 @@ test('an edit changes only the item in its deck, keeping the rest of the file', 
   const { src, sources, k } = scratch();
   const alpha = k().items.get('el/alpha')!;
   assert.equal(notEditable(sources, alpha), null);
-  assert.deepEqual(itemSource(alpha), { kind: 'symbol', label: 'α', gloss: 'alpha' });
+  assert.deepEqual(itemSource(alpha), { kind: 'symbol', label: 'α', gloss: 'alpha', cards: [{ type: 'text', q: 'Name **α**', answer: 'alpha' }] });
   updateItem(sources, alpha, { gloss: 'alpha, the first letter', body: 'line one\nline two', mnemonic: '' });
   const text = fs.readFileSync(path.join(src, 'greek', '01-letters.yaml'), 'utf8');
   assert.match(text, /gloss: alpha, the first letter\n    body: \|-\n      line one\n      line two\n    cards:/);
   assert.match(text, /answer: \[alpha\]/);
   assert.equal(k().items.get('el/alpha')!.body, 'line one\nline two');
   assert.match(notEditable(sources, k().items.get('concepts/note')!)!, /Markdown/);
+});
+
+test('the cards of an item are edited in place, and a new one is a recall card', () => {
+  const { src, sources, k } = scratch();
+  const file = path.join(src, 'greek', '01-letters.yaml');
+  const alpha = () => k().items.get('el/alpha')!;
+  const before = fs.readFileSync(file, 'utf8');
+  updateItem(sources, alpha(), { cards: [{ q: 'Name **α**', answer: 'alpha' }] });
+  assert.equal(fs.readFileSync(file, 'utf8'), before);   // nothing changed, nothing rewritten
+  updateItem(sources, alpha(), { cards: [{ q: 'What is **α** called?', answer: 'alpha\nalfa' }, { q: 'Where is α in the alphabet?', answer: 'First.\nBefore β.' }] });
+  const text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /q: "What is \*\*α\*\* called\?"\n        answer: \[alpha, alfa\]/);
+  assert.match(text, /- type: recall\n        q: Where is α in the alphabet\?\n        answer: \|-\n          First\.\n          Before β\./);
+  assert.deepEqual(alpha().cards.map((c) => c.answer), [['alpha', 'alfa'], ['First.\nBefore β.']]);
+  assert.throws(() => updateItem(sources, alpha(), { cards: [{ q: '', answer: 'alpha' }] }), /needs a question/);
+  assert.throws(() => updateItem(sources, alpha(), { cards: [{ q: 'x', answer: 'alpha' }, { q: 'y', answer: 'z' }, { q: 'only a question' }] }), /question and an answer/);
+  const ref = addItem(sources, k(), 'greek/letters', { label: 'β', gloss: 'beta', cards: [{ q: 'Name **β**', answer: 'beta' }] });
+  assert.equal(k().items.get(ref)!.cards[0].q, 'Name **β**');
 });
 
 test('new items get a key from their label; a full folder and an empty label are refused', () => {

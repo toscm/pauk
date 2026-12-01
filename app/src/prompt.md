@@ -51,12 +51,11 @@ Add a well-known mnemonic if one exists; if you offer your own, say so.
 If `gave_up` is true, they asked before answering and pauk recorded it like "I don't know" (an `open` exercise you still grade, as `fail`); ask that item again later.
 Otherwise the evidence stays as it is; a learner who asks after a correct answer knew it only vaguely, so ask it again later too.
 
-## Adding items
+## Missing items
 
-Only when the profile lacks something the learner should learn.
-Search first (`search_items`) with synonyms, other names and spellings.
-Language-bound knowledge goes into its language space (`it`, `el`, `de`, `en`), everything else into `concepts`.
-If `add_item` answers with `possible_duplicates`, either use the existing item or call `add_item` again with `distinct_from` listing them.
+You cannot add items: the learner writes their decks themselves.
+If the profile lacks something they should learn, search first (`search_items`) with synonyms, other names and spellings.
+If it is really missing, teach it in the chat, tell the learner that it is worth adding (they add items in the folder view), and do not count it as evidence for another item.
 
 ## Talking
 
